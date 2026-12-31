@@ -19,7 +19,8 @@ const SKIP_ABOVE = 24 * 1024, DROP_ABOVE = 1024 * 1024;
 const QUIET = Number(process.env.QUIET_MS || 45000);
 const WRONG_CODES = 12;               // a minute, from one address
 
-const rooms = new Map();              // code -> {version, peers: Map(id -> socket), next}
+const rooms = new Map();              // code -> {version, peers: Map(id -> socket), next, park, keep, ...}
+const EMPTY = Number(process.env.EMPTY_MS || 60000);   // a room made for people who are on their way
 const wrong = new Map();              // address -> count this minute
 let sockets = 0;
 setInterval(() => wrong.clear(), 60000).unref();
@@ -101,12 +102,9 @@ function command(peer, message) {
 	peer.asked = now;
 	if (peer.asks < 0 || lobby.command(peer, message) || peer.room) return;
 	if (message.t === "host") {
-		if (rooms.size >= MOST_ROOMS) return tell(peer, { t: "error", why: "busy" });
-		let code;
-		do code = String(crypto.randomInt(10000)).padStart(4, "0"); while (rooms.has(code));
-		const room = { version: message.v, code, peers: new Map(), next: 1, about: null, barred: new Set(), seek: null, fixture: null };
-		rooms.set(code, room);
-		enter(peer, room, code);
+		const room = make(message.v);
+		if (!room) return tell(peer, { t: "error", why: "busy" });
+		enter(peer, room, room.code);
 	} else if (message.t === "join") {
 		const tries = wrong.get(peer.address) || 0;
 		if (tries >= WRONG_CODES) return tell(peer, { t: "error", why: "wait" });
@@ -122,6 +120,16 @@ function command(peer, message) {
 		enter(peer, room, code);
 		lobby.entered(peer, room, place);
 	}
+}
+
+// A room, empty for now. `code` asks for a certain one.
+function make(version, code = "", park = false) {
+	if (rooms.size >= MOST_ROOMS) return null;
+	if (!code || rooms.has(code)) do code = String(crypto.randomInt(10000)).padStart(4, "0"); while (rooms.has(code));
+	const room = { version, code, peers: new Map(), next: 1, about: null, barred: new Set(), seek: null, fixture: null, park, keep: park };
+	rooms.set(code, room);
+	setTimeout(() => { if (!room.peers.size && rooms.get(code) === room) rooms.delete(code); }, EMPTY).unref();
+	return room;
 }
 
 function enter(peer, room, code) {
@@ -145,7 +153,7 @@ function relay(peer, body) {
 	}
 }
 
-// The host runs the match, so the room ends with them.
+// The host runs the match, so the room ends with them. People walking the park go on in a new one.
 function leave(peer) {
 	peer.gone = true;
 	const room = peer.room;
@@ -155,13 +163,17 @@ function leave(peer) {
 	room.peers.delete(peer.id);
 	const over = peer.id === 1;
 	if (over || !room.peers.size) rooms.delete(peer.code);
+	if (over && room.peers.size && lobby.succeed(room)) {
+		for (const other of room.peers.values()) { other.room = null; setTimeout(() => other.socket.end(), 4000); }
+		return;
+	}
 	for (const other of room.peers.values()) {
 		if (over) { other.room = null; tell(other, { t: "closed" }); setTimeout(() => other.socket.end(), 1000); }
 		else tell(other, { t: "left", id: peer.id });
 	}
 }
 
-lobby.start({ rooms, tell, leave, proxied: BEHIND_PROXY, most: MOST_PLAYERS });
+lobby.start({ rooms, tell, leave, make, proxied: BEHIND_PROXY, most: MOST_PLAYERS });
 
 // Headsets on the same Wi-Fi call out for the server, so nobody has to type an address.
 if (!BEHIND_PROXY) {

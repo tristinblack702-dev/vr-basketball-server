@@ -5,6 +5,8 @@
 // {t:"about",open,mode,court,seats}          the host describes their court
 // {t:"list",v}                           ->  {t:"list",rooms}
 // {t:"quick",v,overall,mode}             ->  {t:"quick",code}           code "" when nobody is waiting
+// {t:"park",v,back,private}              ->  {t:"park",code}            a park lobby with room, the one named if it can
+// {t:"play",court,size,npcs,a,b}             the host of a lobby sends a full court off to its own room
 // {t:"friends",ids}                      ->  {t:"friends",on,asks}      only people who added each other
 // {t:"invite",to}                        ->  the friend gets {t:"invited",from,name,code}
 // {t:"kick",id}                              host only
@@ -21,12 +23,14 @@ const START = 1000, GATHER = Number(process.env.GATHER_MS || 45000);
 const EARLY = Number(process.env.EARLY_MS || 45000);  // leaving before this counts for nobody
 const SETTLE = Number(process.env.SETTLE_MS || 6000);
 const REMEMBER = 20000;
-let rooms, tell, leave, most, secret;
+const WALK = Number(process.env.WALK_MS || 15000);    // a park game waits this long for somebody late
+let rooms, tell, leave, make, most, secret;
+const moved = new Map();    // code of a lobby whose host left -> its new code
 const people = new Map();   // id -> its sockets
 const cards = new Map();    // newest card of everyone and every team seen since the start
 
 function start(from) {
-	({ rooms, tell, leave, most } = from);
+	({ rooms, tell, leave, make, most } = from);
 	secret = process.env.SECRET || own(from.proxied);
 	setInterval(pair, 2000).unref();
 }
@@ -94,13 +98,17 @@ function command(peer, m) {
 			return true;
 		}
 		case "about":
-			if (host) room.about = { open: m.open === true, mode: whole(m.mode, 0, 5), court: whole(m.court, 0, 63), seats: whole(m.seats, 1, most) };
+			if (host) room.keep = room.park || m.keep === true;
+			if (host) room.about = { open: m.open === true && !room.park, mode: whole(m.mode, 0, 5), court: whole(m.court, 0, 63), seats: whole(m.seats, 1, most) };
 			return true;
 		case "list": {
 			const list = [];
 			for (const one of rooms.values())
 				if (free(one, m.v)) list.push({ code: one.code, name: title(one.peers.get(1)), people: one.peers.size, overall: level(one), ...one.about });
-			tell(peer, { t: "list", rooms: list.slice(-30).reverse() });
+			const parks = [];
+			for (const one of rooms.values())
+				if (one.park && one.version === m.v && one.peers.size) parks.push({ code: one.code, people: one.peers.size, names: inside(one).map(title) });
+			tell(peer, { t: "list", rooms: list.slice(-30).reverse(), parks: parks.slice(0, 12), courts: [...rooms.values()].filter((r) => r.fixture && r.fixture.park && r.version === m.v && r.peers.size).length });
 			return true;
 		}
 		case "quick": {
@@ -114,6 +122,14 @@ function command(peer, m) {
 			tell(peer, { t: "quick", code: best ? best.code : "" });
 			return true;
 		}
+		case "park": {
+			const found = lounge(peer, m);
+			tell(peer, { t: "park", code: found ? found.code : "" });
+			return true;
+		}
+		case "play":
+			if (host && room.keep && !locked(room)) play(room, m);
+			return true;
 		case "friends":
 			befriend(peer, m.ids);
 			if (peer.me) tell(peer, { t: "friends", ...around(peer) });
@@ -270,20 +286,77 @@ function entered(peer, room, who) {
 	if (!f || f.over || !who || !peer.me || peer.me.i !== who) return;
 	for (const [key, id] of f.keys) if (id === who) f.keys.delete(key);
 	peer.side = f.sides.get(who);
-	if (f.keys.size) return;
+	if (!f.keys.size) begin(room);
+}
+
+function begin(room) {
+	const f = room.fixture;
+	f.keys.clear();
 	clearTimeout(f.timer);
 	f.started = Date.now();
 	const sides = {};
 	for (const p of inside(room)) sides[p.id] = p.side;
 	f.r = [0, 1].map((side) => f.teams[side] ? f.teams[side].r : mean(inside(room).filter((p) => p.side === side).map((p) => p.me.r)));
-	for (const p of inside(room)) tell(p, { t: "fixture", kind: f.kind, sides, teams: f.teams.map(team), ratings: f.r.map(Math.round) });
+	for (const p of inside(room)) tell(p, { t: "fixture", kind: f.kind, sides, teams: f.teams.map(team), ratings: f.r.map(Math.round), ...f.park });
+}
+
+// --- The park. Lobbies are rooms anybody may walk into; a court that is full gets a room of its own. ---
+
+function lounge(peer, m) {
+	const full = (room) => room.peers.size >= most || room.next > 250 || room.version !== m.v || room.barred.has(peer.me ? peer.me.i : peer.address);
+	let code = typeof m.back === "string" && /^\d{4}$/.test(m.back) ? m.back : "";
+	for (let i = 0; i < 20 && moved.has(code) && !rooms.has(code); i++) code = moved.get(code);
+	const last = rooms.get(code);
+	if (last && last.keep && !full(last)) return last;
+	// Friends who all went off to play meet again under the code they had.
+	if (m.private === true && code && !last) { const again = make(m.v, code); if (again) again.keep = true; return again; }
+	const open = [...rooms.values()].filter((r) => r.park && !full(r)).sort((a, b) => b.peers.size - a.peers.size);
+	return open.find((r) => r.peers.size <= most - 2) || open[0] || make(m.v, "", true);
+}
+
+function play(room, m) {
+	const size = whole(m.size, 1, 5), side = (ids) => [...new Set(Array.isArray(ids) ? ids : [])].map((id) => room.peers.get(id)).filter((p) => p && p.me).slice(0, size);
+	const a = side(m.a), b = m.npcs === true ? [] : side(m.b).filter((p) => !a.includes(p));
+	if (!a.length || m.npcs !== true && !b.length) return;
+	const court = make(room.version);
+	if (!court) return;
+	const f = { kind: "park", park: { on: whole(m.court, 0, 63), size, npcs: m.npcs === true, back: room.code, private: !room.park }, sides: new Map(), keys: new Map(), teams: [null, null], started: 0, over: false, said: new Map() };
+	court.fixture = f;
+	const moves = [];
+	[a, b].forEach((some, index) => some.forEach((p) => {
+		const key = crypto.randomBytes(9).toString("base64url");
+		f.sides.set(p.me.i, index);
+		f.keys.set(key, p.me.i);
+		moves.push([p, key]);
+	}));
+	f.timer = setTimeout(() => {
+		if (f.started || f.over) return;
+		const here = inside(court);
+		if (here.some((p) => p.side === 0) && (f.park.npcs || here.some((p) => p.side === 1))) return begin(court);
+		f.over = true;
+		for (const p of here) tell(p, { t: "unmatched", ...f.park });
+	}, WALK);
+	for (const [p, key] of moves) tell(p, { t: "move", code: court.code, key, why: "park" });
+}
+
+// The host of a lobby has gone: everybody left meets in a new one, and the first there is its host.
+function succeed(room) {
+	if (!room.keep || room.fixture) return false;
+	const next = make(room.version, "", room.park);
+	if (!next) return false;
+	next.keep = true;
+	next.barred = room.barred;
+	moved.set(room.code, next.code);
+	if (moved.size > 2000) moved.delete(moved.keys().next().value);
+	for (const p of inside(room)) tell(p, { t: "move", code: next.code, key: "", why: "host" });
+	return true;
 }
 
 const mean = (list) => list.reduce((a, b) => a + b, 0) / Math.max(list.length, 1);
 
 function result(peer, room, m) {
 	const f = room.fixture;
-	if (!f.started || f.over || !peer.me || f.said.has(peer.me.i) || !Number.isInteger(m.ours) || !Number.isInteger(m.theirs)) return;
+	if (!f.started || f.over || f.park || !peer.me || f.said.has(peer.me.i) || !Number.isInteger(m.ours) || !Number.isInteger(m.theirs)) return;
 	f.said.set(peer.me.i, [peer.side, peer.side ? [m.theirs, m.ours] : [m.ours, m.theirs]]);
 	if (f.said.size >= inside(room).length) decide(room);
 	else if (!f.timer2) f.timer2 = setTimeout(() => decide(room), SETTLE);
@@ -327,7 +400,7 @@ function settle(room, winner, skip = () => false) {
 function left(peer, room) {
 	if (room.seek) { room.seek = null; for (const p of inside(room)) if (p !== peer) tell(p, { t: "seeking", kind: "" }); }
 	const f = room.fixture;
-	if (!f || f.over) return;
+	if (!f || f.over || f.park) return;
 	if (!f.started) {
 		f.over = true; clearTimeout(f.timer);
 		for (const p of inside(room)) if (p !== peer) tell(p, { t: "unmatched" });
@@ -342,4 +415,4 @@ function left(peer, room) {
 	if (alone || peer.id === 1) settle(room, 1 - peer.side, (p) => p.side === peer.side && !f.teams[p.side]);
 }
 
-module.exports = { start, command, place, entered, left, gone };
+module.exports = { start, command, place, entered, left, gone, succeed };
