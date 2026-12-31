@@ -5,7 +5,8 @@
 // Text messages are JSON:   {t:"host",v} {t:"join",v,code}  ->  {t:"room",code,id,peers} {t:"error",why}
 //                           {t:"joined",id} {t:"left",id} {t:"closed"}      The rest is in lobby.js.
 // Binary messages:          byte 0 is who it is for (0 everyone else); it arrives as who it is from.
-//                           byte 1 is the kind; 128 and up may be skipped for a slow receiver.
+//                           byte 1 is the kind; 128 and up may be skipped for a slow receiver. Kind 130
+//                           goes to the other rooms of the same park: what can be seen from court to court.
 "use strict";
 const http = require("http"), crypto = require("crypto"), lobby = require("./lobby");
 
@@ -20,6 +21,7 @@ const QUIET = Number(process.env.QUIET_MS || 45000);
 const WRONG_CODES = 12;               // a minute, from one address
 
 const rooms = new Map();              // code -> {version, peers: Map(id -> socket), next, park, keep, ...}
+const SHOW = 130;
 const EMPTY = Number(process.env.EMPTY_MS || 60000);   // a room made for people who are on their way
 const wrong = new Map();              // address -> count this minute
 let sockets = 0;
@@ -123,13 +125,19 @@ function command(peer, message) {
 }
 
 // A room, empty for now. `code` asks for a certain one.
-function make(version, code = "", park = false) {
+function make(version, code = "", park = false, family = null) {
 	if (rooms.size >= MOST_ROOMS) return null;
 	if (!code || rooms.has(code)) do code = String(crypto.randomInt(10000)).padStart(4, "0"); while (rooms.has(code));
-	const room = { version, code, peers: new Map(), next: 1, about: null, barred: new Set(), seek: null, fixture: null, park, keep: park };
+	const room = { version, code, peers: new Map(), next: 1, about: null, barred: new Set(), seek: null, fixture: null, park, keep: park, family: family || new Set() };
 	rooms.set(code, room);
-	setTimeout(() => { if (!room.peers.size && rooms.get(code) === room) rooms.delete(code); }, EMPTY).unref();
+	room.family.add(room);
+	setTimeout(() => { if (!room.peers.size && rooms.get(code) === room) drop(room); }, EMPTY).unref();
 	return room;
+}
+
+function drop(room) {
+	rooms.delete(room.code);
+	room.family.delete(room);
 }
 
 function enter(peer, room, code) {
@@ -144,6 +152,12 @@ function enter(peer, room, code) {
 function relay(peer, body) {
 	if (!peer.room || body.length < 2) return;
 	const to = body[0], maySkip = body[1] >= 128;
+	if (body[1] === SHOW) {
+		body[0] = 0;
+		for (const room of peer.room.family)
+			if (room !== peer.room) for (const other of room.peers.values()) if (other.socket.writableLength <= SKIP_ABOVE) frame(other, 2, body);
+		return;
+	}
 	body[0] = peer.id;
 	for (const other of to ? [peer.room.peers.get(to)] : peer.room.peers.values()) {
 		if (!other || other === peer) continue;
@@ -162,7 +176,7 @@ function leave(peer) {
 	lobby.left(peer, room);
 	room.peers.delete(peer.id);
 	const over = peer.id === 1;
-	if (over || !room.peers.size) rooms.delete(peer.code);
+	if (over || !room.peers.size) drop(room);
 	if (over && room.peers.size && lobby.succeed(room)) {
 		for (const other of room.peers.values()) { other.room = null; setTimeout(() => other.socket.end(), 4000); }
 		return;

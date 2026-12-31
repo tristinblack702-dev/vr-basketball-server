@@ -7,6 +7,7 @@
 // {t:"quick",v,overall,mode}             ->  {t:"quick",code}           code "" when nobody is waiting
 // {t:"park",v,back,private}              ->  {t:"park",code}            a park lobby with room, the one named if it can
 // {t:"play",court,size,npcs,a,b}             the host of a lobby sends a full court off to its own room
+// {t:"gym",ids}                              the host of a lobby sends the people on the gym's ring to MyCourt together
 // {t:"friends",ids}                      ->  {t:"friends",on,asks}      only people who added each other
 // {t:"invite",to}                        ->  the friend gets {t:"invited",from,name,code}
 // {t:"kick",id}                              host only
@@ -129,6 +130,9 @@ function command(peer, m) {
 		}
 		case "play":
 			if (host && room.keep && !locked(room)) play(room, m);
+			return true;
+		case "gym":
+			if (host && room.keep && !locked(room)) gym(room, m);
 			return true;
 		case "friends":
 			befriend(peer, m.ids);
@@ -309,16 +313,37 @@ function lounge(peer, m) {
 	const last = rooms.get(code);
 	if (last && last.keep && !full(last)) return last;
 	// Friends who all went off to play meet again under the code they had.
-	if (m.private === true && code && !last) { const again = make(m.v, code); if (again) again.keep = true; return again; }
+	if (m.private === true && code && !last) { const again = make(m.v, code, false, kin(m.v, code)); if (again) again.keep = true; return again; }
 	const open = [...rooms.values()].filter((r) => r.park && !full(r)).sort((a, b) => b.peers.size - a.peers.size);
-	return open.find((r) => r.peers.size <= most - 2) || open[0] || make(m.v, "", true);
+	return open.find((r) => r.peers.size <= most - 2) || open[0] || make(m.v, "", true, kin(m.v, ""));
+}
+
+// Games still going on, whose lobby emptied when everybody walked onto a court. A new lobby belongs to them.
+function kin(version, code) {
+	for (const room of rooms.values()) {
+		if (room.version !== version || !room.fixture || !room.fixture.park || !room.peers.size) continue;
+		if (code ? room.fixture.park.back !== code : room.fixture.park.private) continue;
+		if (![...room.family].some((r) => r.keep)) return room.family;
+	}
+	return null;
+}
+
+// Everybody named meets at MyCourt, in a private room that outlives its host.
+function gym(room, m) {
+	const some = [...new Set(Array.isArray(m.ids) ? m.ids : [])].map((id) => room.peers.get(id)).filter(Boolean).slice(0, most);
+	const next = some.length && make(room.version);
+	if (!next) return;
+	next.keep = true;
+	for (const p of some) tell(p, { t: "move", code: next.code, key: "", why: "gym" });
 }
 
 function play(room, m) {
 	const size = whole(m.size, 1, 5), side = (ids) => [...new Set(Array.isArray(ids) ? ids : [])].map((id) => room.peers.get(id)).filter((p) => p && p.me).slice(0, size);
 	const a = side(m.a), b = m.npcs === true ? [] : side(m.b).filter((p) => !a.includes(p));
 	if (!a.length || m.npcs !== true && !b.length) return;
-	const court = make(room.version);
+	// Somebody is still playing there.
+	if ([...room.family].some((r) => r.fixture && r.fixture.park && !r.fixture.over && r.fixture.park.on === m.court && (r.peers.size || !r.fixture.started))) return;
+	const court = make(room.version, "", false, room.family);
 	if (!court) return;
 	const f = { kind: "park", park: { on: whole(m.court, 0, 63), size, npcs: m.npcs === true, back: room.code, private: !room.park }, sides: new Map(), keys: new Map(), teams: [null, null], started: 0, over: false, said: new Map() };
 	court.fixture = f;
@@ -342,7 +367,7 @@ function play(room, m) {
 // The host of a lobby has gone: everybody left meets in a new one, and the first there is its host.
 function succeed(room) {
 	if (!room.keep || room.fixture) return false;
-	const next = make(room.version, "", room.park);
+	const next = make(room.version, "", room.park, room.family);
 	if (!next) return false;
 	next.keep = true;
 	next.barred = room.barred;
