@@ -1,12 +1,13 @@
-// Room-code relay for VR Basketball. Passes messages between the players of a room and knows
-// nothing about the game. Needs Node 18 or newer and no packages:  node server.js
+// Rooms for VR Basketball: a relay between the players of a room, and in lobby.js the ways to find
+// people: open courts, friends, matchmaking and rankings. Needs Node 18 or newer and no packages:
+//   node server.js
 //
 // Text messages are JSON:   {t:"host",v} {t:"join",v,code}  ->  {t:"room",code,id,peers} {t:"error",why}
-//                           {t:"joined",id} {t:"left",id} {t:"closed"}
+//                           {t:"joined",id} {t:"left",id} {t:"closed"}      The rest is in lobby.js.
 // Binary messages:          byte 0 is who it is for (0 everyone else); it arrives as who it is from.
 //                           byte 1 is the kind; 128 and up may be skipped for a slow receiver.
 "use strict";
-const http = require("http"), crypto = require("crypto");
+const http = require("http"), crypto = require("crypto"), lobby = require("./lobby");
 
 const PORT = Number(process.env.PORT || 8787);
 // Render sets RENDER by itself.
@@ -38,7 +39,7 @@ server.on("upgrade", (req, socket) => {
 	const forwarded = BEHIND_PROXY && (req.headers["cf-connecting-ip"] || req.headers["x-forwarded-for"]);
 	const peer = {
 		socket, id: 0, room: null, code: "", heard: Date.now(), pending: Buffer.alloc(0), parts: [], partKind: 0,
-		allowance: RATE, topped: Date.now(), gone: false,
+		allowance: RATE, topped: Date.now(), gone: false, asks: 40, asked: Date.now(), me: null, friends: new Set(), side: 0,
 		address: forwarded ? String(forwarded).split(",").pop().trim() : socket.remoteAddress,
 	};
 	const timer = setInterval(() => {
@@ -50,7 +51,7 @@ server.on("upgrade", (req, socket) => {
 		try { read(peer, data); } catch (error) { socket.destroy(); }
 	});
 	socket.on("error", () => socket.destroy());
-	socket.on("close", () => { clearInterval(timer); sockets--; leave(peer); });
+	socket.on("close", () => { clearInterval(timer); sockets--; leave(peer); lobby.gone(peer); });
 });
 
 function frame(peer, opcode, body) {
@@ -94,12 +95,16 @@ function read(peer, data) {
 }
 
 function command(peer, message) {
-	if (!message || peer.room) return;
+	if (!message || typeof message !== "object") return;
+	const now = Date.now();
+	peer.asks = Math.min(40, peer.asks + (now - peer.asked) / 100) - 1;
+	peer.asked = now;
+	if (peer.asks < 0 || lobby.command(peer, message) || peer.room) return;
 	if (message.t === "host") {
 		if (rooms.size >= MOST_ROOMS) return tell(peer, { t: "error", why: "busy" });
 		let code;
 		do code = String(crypto.randomInt(10000)).padStart(4, "0"); while (rooms.has(code));
-		const room = { version: message.v, peers: new Map(), next: 1 };
+		const room = { version: message.v, code, peers: new Map(), next: 1, about: null, barred: new Set(), seek: null, fixture: null };
 		rooms.set(code, room);
 		enter(peer, room, code);
 	} else if (message.t === "join") {
@@ -110,9 +115,12 @@ function command(peer, message) {
 			wrong.set(peer.address, tries + 1);
 			return tell(peer, { t: "error", why: "code" });
 		}
+		const place = lobby.place(room, message.key);
+		if (room.fixture && !room.fixture.over && !place || room.barred.has(peer.me ? peer.me.i : peer.address)) return tell(peer, { t: "error", why: "full" });
 		if (room.version !== message.v) return tell(peer, { t: "error", why: "version" });
 		if (room.peers.size >= MOST_PLAYERS || room.next > 250) return tell(peer, { t: "error", why: "full" });
 		enter(peer, room, code);
+		lobby.entered(peer, room, place);
 	}
 }
 
@@ -143,6 +151,7 @@ function leave(peer) {
 	const room = peer.room;
 	if (!room) return;
 	peer.room = null;
+	lobby.left(peer, room);
 	room.peers.delete(peer.id);
 	const over = peer.id === 1;
 	if (over || !room.peers.size) rooms.delete(peer.code);
@@ -151,6 +160,8 @@ function leave(peer) {
 		else tell(other, { t: "left", id: peer.id });
 	}
 }
+
+lobby.start({ rooms, tell, leave, proxied: BEHIND_PROXY, most: MOST_PLAYERS });
 
 // Headsets on the same Wi-Fi call out for the server, so nobody has to type an address.
 if (!BEHIND_PROXY) {
